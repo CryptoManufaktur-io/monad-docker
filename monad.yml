@@ -1,140 +1,276 @@
+# Monad full node. bft and execution run with host networking, like the bare-metal install: raptorcast is
+# UDP-heavy and a NAT hop would be measured as "Docker overhead". Host UFW/firewall rules apply as usual.
+# rpc is the only service that talks HTTP to the outside; it sits on the compose network so Traefik can reach it
+# through labels (ext-network.yml), like every other *-docker repo. It needs no host network: it only uses the
+# mempool unix socket in the monad-home volume and the TrieDB device.
 x-logging: &logging
   logging:
     driver: json-file
     options:
       max-size: 100m
       max-file: "3"
-      tag: '{{.ImageName}}|{{.Name}}|{{.ImageFullID}}|{{.FullID}}'
+
+x-monad: &monad
+  image: monad:${MONAD_VERSION:-0.17.1}
+  build:
+    context: ./monad
+    args:
+      - MONAD_VERSION=${MONAD_VERSION:-0.17.1}
+      - MONAD_SERVICES_VERSION=${MONAD_SERVICES_VERSION-0.1.1}
+  pull_policy: never
+  init: true
+  user: "10001:10001"
+  <<: *logging
+
+# What io_uring + hugepages + the TrieDB block device need from the container runtime:
+x-monad-runtime: &monad-runtime
+  security_opt:
+    - seccomp=unconfined        # Docker's default profile blocks io_uring_setup
+  cap_add:
+    - IPC_LOCK
+    - SYS_NICE
+  ulimits:
+    memlock: -1
+    nofile:
+      soft: 1048576
+      hard: 1048576
+  # The TrieDB device node is created by host-init in /dev/monad/ (a directory Docker creates if missing), and is
+  # opened through this bind mount. A `devices:` mapping would fail the container start after a reboot, when host-init
+  # has not recreated the device yet, and Docker never retries a failed start. The cgroup rule allows block devices.
+  device_cgroup_rules:
+    - ${TRIEDB_CGROUP_RULE:-b 7:* rmw}
+  volumes:
+    - monad-home:/home/monad
+    - /dev/monad:/hostdev
+
+x-monad-env: &monad-env
+  NETWORK: ${NETWORK:-mainnet}
+  NODE_NAME: ${NODE_NAME:-full_monad_docker}
+  BENEFICIARY_ADDRESS: ${BENEFICIARY_ADDRESS:-0x0000000000000000000000000000000000000000}
+  KEYSTORE_PASSWORD: ${KEYSTORE_PASSWORD:-}
+  PUBLIC_IP: ${PUBLIC_IP:-}
+  CONSENSUS_PORT: ${CONSENSUS_PORT:-8000}
+  AUTH_PORT: ${AUTH_PORT:-8001}
+  EXEC_CPUS: ${EXEC_CPUS:-}
+  BFT_CPUS: ${BFT_CPUS:-}
+  RPC_CPUS: ${RPC_CPUS:-}
+  TRIEDB_MODE: ${TRIEDB_MODE:-loop}
+  TRIEDB_NODE: ${TRIEDB_NODE:-/dev/monad/triedb}
+  TRIEDB_PATH: /hostdev/triedb
+  REMOTE_VALIDATORS_URL: ${REMOTE_VALIDATORS_URL:-https://bucket.monadinfra.com/validators/mainnet/validators.toml}
+  REMOTE_FORKPOINT_URL: ${REMOTE_FORKPOINT_URL:-https://bucket.monadinfra.com/forkpoint/mainnet/forkpoint.toml}
+  RETENTION_LEDGER: ${RETENTION_LEDGER:-600}
+  RETENTION_WAL: ${RETENTION_WAL:-300}
+  RETENTION_FORKPOINT: ${RETENTION_FORKPOINT:-300}
+  RETENTION_VALIDATORS: ${RETENTION_VALIDATORS:-43200}
+  OTEL_ENDPOINT: http://127.0.0.1:4317
+
+x-host-privileged: &host-privileged
+  <<: *logging
+  image: monad:${MONAD_VERSION:-0.17.1}
+  build:
+    context: ./monad
+    args:
+      - MONAD_VERSION=${MONAD_VERSION:-0.17.1}
+      - MONAD_SERVICES_VERSION=${MONAD_SERVICES_VERSION-0.1.1}
+  pull_policy: never
+  network_mode: host             # net.core.* sysctls are only visible in the host network namespace
+  privileged: true               # loop devices, /sys hugepages, /proc/sys, mknod
+  user: root
+  restart: "no"
+  volumes:
+    - /dev:/dev
+    - triedb-img:/triedb-img
+    - monad-home:/home/monad
+  environment: &host-env
+    <<: *monad-env
+    TRIEDB_DEVICE: ${TRIEDB_DEVICE:-}
+    TRIEDB_SIZE_GB: ${TRIEDB_SIZE_GB:-1788}
+    TRIEDB_PREALLOCATE: ${TRIEDB_PREALLOCATE:-true}
+    TRIEDB_SECTOR_SIZE: ${TRIEDB_SECTOR_SIZE:-512}
+    LOOP_DIRECT_IO: ${LOOP_DIRECT_IO:-true}
+    HUGEPAGES_1G: ${HUGEPAGES_1G:-0}
+    HUGEPAGES_2M: ${HUGEPAGES_2M:-1024}
+    TUNE_SYSCTLS: ${TUNE_SYSCTLS:-true}
+    KEEP_HUGEPAGES: ${KEEP_HUGEPAGES:-false}
 
 services:
-  monad:
-    build:
-      context: ./monad
-      dockerfile: Dockerfile.source
-      args:
-        - MONAD_VERSION=${MONAD_VERSION:-0.14.1}
-    image: monad:local
-    pull_policy: never
-    user: monad
-    restart: unless-stopped
-    stop_grace_period: 5m
+  # Runs on every `up` (idempotent): reserves hugepages, raises UDP buffers, makes sure the TrieDB block device
+  # exists (loop device on an image in the triedb-img volume, or a real device) and exposes it as ${TRIEDB_NODE}.
+  host-init:
+    <<: *host-privileged
+    command: ["host-init"]
+    init: true
+    restart: unless-stopped      # re-runs after a reboot, before/while the Monad services retry their start
     environment:
-      # Network configuration (mainnet or testnet)
-      - NETWORK=${NETWORK}
-      - NODE_NAME=${NODE_NAME}
+      <<: *host-env
+      HOST_INIT_KEEPALIVE: "true"
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 5s
+      retries: 120
+      start_period: 5s
 
-      # Beneficiary address for rewards (use burn address for full nodes)
-      - BENEFICIARY_ADDRESS=${BENEFICIARY_ADDRESS:-0x0000000000000000000000000000000000000000}
-
-      # Logging level
-      - RUST_LOG=${LOG_LEVEL:-info}
-      - LOG_LEVEL=${LOG_LEVEL:-info}
-
-      # Ports
-      - CONSENSUS_PORT=${CONSENSUS_PORT:-8000}
-      - AUTH_PORT=${AUTH_PORT:-8001}
-      - RPC_PORT=${RPC_PORT:-8545}
-      - WS_PORT=${WS_PORT:-8546}
-      - METRICS_PORT=${METRICS_PORT:-8889}
-
-      # Keystore password (optional, will be generated if not provided)
-      - KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD:-}
-
-      # Snapshot configuration (optional, for fast sync)
-      - SNAPSHOT=${SNAPSHOT:-}
-      - SNAPSHOT_PART=${SNAPSHOT_PART:-}
-
-      # Remote configuration URLs (optional overrides)
-      - VALIDATORS_REMOTE_URL=${VALIDATORS_REMOTE_URL:-}
-      - FORKPOINT_REMOTE_URL=${FORKPOINT_REMOTE_URL:-}
-
-      # Bootstrap peers (optional)
-      - BOOTSTRAP_PEERS=${BOOTSTRAP_PEERS:-}
-
-      # Data retention settings (in minutes, default 7 days)
-      - RETENTION_BFT_HEADERS=${RETENTION_BFT_HEADERS:-10080}
-      - RETENTION_BFT_BODIES=${RETENTION_BFT_BODIES:-10080}
-      - RETENTION_EXEC_BLOCKS=${RETENTION_EXEC_BLOCKS:-10080}
-      - RETENTION_EXEC_RECEIPTS=${RETENTION_EXEC_RECEIPTS:-10080}
-
-      # RPC/Archive configuration (optional)
-      - ENABLE_TRACE_CALLS=${ENABLE_TRACE_CALLS:-false}
-      - EXECUTION_EXTRA_FLAGS=${EXECUTION_EXTRA_FLAGS:-}
-
-      # AWS Archive configuration (optional)
-      - ARCHIVE_API_KEY=${ARCHIVE_API_KEY:-}
-      - ARCHIVE_BUCKET=${ARCHIVE_BUCKET:-}
-      - ARCHIVE_URL=${ARCHIVE_URL:-}
-      - ARCHIVE_REGION=${ARCHIVE_REGION:-us-east-1}
-
-      # MongoDB Archive configuration (optional)
-      - MONGO_URL=${MONGO_URL:-}
-      - MONGO_DB_NAME=${MONGO_DB_NAME:-monad-archive}
-    ports:
-      # Consensus P2P (always exposed)
-      - ${CONSENSUS_PORT:-8000}:${CONSENSUS_PORT:-8000}/tcp
-      - ${CONSENSUS_PORT:-8000}:${CONSENSUS_PORT:-8000}/udp
-      # Authenticated peer discovery (always exposed)
-      - ${AUTH_PORT:-8001}:${AUTH_PORT:-8001}/udp
-    <<: *logging
-    volumes:
-      - monad-bft-data:/home/monad/monad-bft
-      - triedb-data:/triedb
-      - keystore-data:/home/monad/.monad-keystore
-    labels:
-        # Metrics labels
-        - metrics.scrape=true
-        - metrics.path=/metrics
-        - metrics.port=${METRICS_PORT:-8889}
-        - metrics.instance=monad
-        - metrics.network=${NETWORK}
-
-        # Traefik labels for RPC
-        - traefik.enable=true
-        - traefik.http.routers.${RPC_HOST}.service=${RPC_HOST}
-        - traefik.http.routers.${RPC_HOST}.entrypoints=websecure
-        - traefik.http.routers.${RPC_HOST}.rule=Host(`${RPC_HOST}.${DOMAIN}`)
-        - traefik.http.routers.${RPC_HOST}.tls.certresolver=letsencrypt
-        - traefik.http.routers.${RPC_HOST}lb.service=${RPC_HOST}
-        - traefik.http.routers.${RPC_HOST}lb.entrypoints=websecure
-        - traefik.http.routers.${RPC_HOST}lb.rule=Host(`${RPC_LB}.${DOMAIN}`)
-        - traefik.http.routers.${RPC_HOST}lb.tls.certresolver=letsencrypt
-        - traefik.http.services.${RPC_HOST}.loadbalancer.server.port=${RPC_PORT:-8545}
-
-        # Traefik labels for WebSocket
-        - traefik.http.routers.${WS_HOST:-monadws}.service=${WS_HOST:-monadws}
-        - traefik.http.routers.${WS_HOST:-monadws}.entrypoints=websecure
-        - traefik.http.routers.${WS_HOST:-monadws}.rule=Host(`${WS_HOST:-monadws}.${DOMAIN}`)
-        - traefik.http.routers.${WS_HOST:-monadws}.tls.certresolver=letsencrypt
-        - traefik.http.routers.${WS_HOST:-monadws}lb.service=${WS_HOST:-monadws}
-        - traefik.http.routers.${WS_HOST:-monadws}lb.entrypoints=websecure
-        - traefik.http.routers.${WS_HOST:-monadws}lb.rule=Host(`${WS_LB:-monadws-lb}.${DOMAIN}`)
-        - traefik.http.routers.${WS_HOST:-monadws}lb.tls.certresolver=letsencrypt
-        - traefik.http.services.${WS_HOST:-monadws}.loadbalancer.server.port=${WS_PORT:-8546}
-
-  cli:
+  # Undoes host-init at runtime (detach loop device, remove the /dev node, restore hugepages and sysctls).
+  # Run by `./ethd down`. The data stays in the volumes.
+  host-release:
+    <<: *host-privileged
     profiles: ["tools"]
-    build:
-      context: ./monad
-      dockerfile: Dockerfile.source
-      args:
-        - MONAD_VERSION=${MONAD_VERSION:-0.14.1}
-    image: monad:local
-    pull_policy: never
-    user: monad
+    command: ["host-release"]
+
+  # Keys, node.toml, TrieDB format and snapshot restore. Only does work the first time.
+  prepare:
+    <<: [*monad, *monad-runtime]
+    network_mode: host
+    restart: "no"
+    cpuset: ${EXEC_CPUS:-}
+    command: ["prepare"]
+    depends_on:
+      host-init:
+        condition: service_healthy
     environment:
-      - NETWORK=${NETWORK}
-      - NODE_NAME=${NODE_NAME}
-      - RUST_LOG=${LOG_LEVEL:-info}
-      - LOG_LEVEL=${LOG_LEVEL:-info}
+      <<: *monad-env
+      SNAPSHOT_RESTORE: ${SNAPSHOT_RESTORE:-true}
+      SNAPSHOT_URL: ${SNAPSHOT_URL:-}
+      SNAPSHOT_CHECKSUM_URL: ${SNAPSHOT_CHECKSUM_URL:-}
+      SNAPSHOT_BLOCK_ID: ${SNAPSHOT_BLOCK_ID:-}
+      KEEP_SNAPSHOT: ${KEEP_SNAPSHOT:-true}
+      REQUIRED_SPACE_GB: ${REQUIRED_SPACE_GB:-100}
+      MAX_CONNECTIONS: ${MAX_CONNECTIONS:-8}
+      LOAD_BUFFER_SIZE: ${LOAD_BUFFER_SIZE:-}
+      CONFIG_URL: ${CONFIG_URL:-}
+      BUCKET_URL: ${BUCKET_URL:-https://bucket.monadinfra.com}
+
+  bft:
+    <<: [*monad, *monad-runtime]
+    network_mode: host
+    restart: always
+    stop_grace_period: 2m
+    cpuset: ${BFT_CPUS:-}
+    command: ["bft"]
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+      otelcol:
+        condition: service_started
+    environment:
+      <<: *monad-env
+      RUST_LOG: ${BFT_RUST_LOG:-debug,h2=warn,tower=warn,opentelemetry_sdk=warn,opentelemetry-otlp=warn}
+      AUTO_SOFT_RESET: ${AUTO_SOFT_RESET:-true}
+      SOFT_RESET_AFTER_S: ${SOFT_RESET_AFTER_S:-120}
+      BUCKET_URL: ${BUCKET_URL:-https://bucket.monadinfra.com}
+
+  execution:
+    <<: [*monad, *monad-runtime]
+    network_mode: host
+    restart: always
+    stop_grace_period: 5m
+    cpuset: ${EXEC_CPUS:-}
+    command: ["execution"]
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    environment:
+      <<: *monad-env
+      ENABLE_TRACE_CALLS: ${ENABLE_TRACE_CALLS:-false}
+      EXECUTION_EXTRA_FLAGS: ${EXECUTION_EXTRA_FLAGS:-}
+      EXEC_LOG_LEVEL: ${EXEC_LOG_LEVEL:-INFO}
+
+  rpc:
+    <<: [*monad, *monad-runtime]
+    restart: always
+    cpuset: ${RPC_CPUS:-}
+    command: ["rpc"]
+    expose:
+      - ${RPC_PORT:-8080}
+    ports:
+      - ${RPC_PUBLISH_BIND:-127.0.0.1}:${RPC_PORT:-8080}:${RPC_PORT:-8080}/tcp
+      - ${RPC_PUBLISH_BIND:-127.0.0.1}:9144:9144/tcp
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    environment:
+      <<: *monad-env
+      OTEL_ENDPOINT: ""          # rpc serves its own Prometheus metrics on 9144
+      RUST_LOG: ${RPC_RUST_LOG:-info}
+      RPC_BIND: 0.0.0.0
+      RPC_PORT: ${RPC_PORT:-8080}
+      WS_ENABLED: ${WS_ENABLED:-false}
+      WS_PORT: ${WS_PORT:-8081}
+      RPC_METRICS_BIND: 0.0.0.0:9144
+      ARCHIVE_URL: ${ARCHIVE_URL:-}
+
+  otelcol:
+    <<: *logging
+    image: otel/opentelemetry-collector-contrib:0.116.1
+    restart: always
+    network_mode: host
+    command: ["--config=/etc/otelcol/config.yaml"]
     volumes:
-      - monad-bft-data:/home/monad/monad-bft
-      - triedb-data:/triedb
-      - keystore-data:/home/monad/.monad-keystore
-    entrypoint:
-      - /bin/bash
+      - ./monad/otel-config.yaml:/etc/otelcol/config.yaml:ro
+    environment:
+      METRICS_BIND: ${METRICS_BIND:-127.0.0.1}
+      METRICS_PORT: ${METRICS_PORT:-8889}
+
+  # The monad-cruft timer: removes old ledger/forkpoint/validators files, hourly.
+  cruft:
+    <<: [*monad]
+    network_mode: host
+    restart: always
+    command: ["cruft"]
+    volumes:
+      - monad-home:/home/monad
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    environment:
+      <<: *monad-env
+
+  # `./ethd bench`: fio, plain file vs loop device, on a scratch image. Never touches the node's TrieDB.
+  bench:
+    <<: *host-privileged
+    profiles: ["tools"]
+    command: ["bench"]
+    environment:
+      <<: *host-env
+      BENCH_SIZE_GB: ${BENCH_SIZE_GB:-32}
+      BENCH_SECONDS: ${BENCH_SECONDS:-30}
+
+  # `./ethd soft-reset`: fresh forkpoint after downtime (node stopped), see Monad's soft reset docs.
+  soft-reset:
+    <<: [*monad]
+    network_mode: host
+    profiles: ["tools"]
+    restart: "no"
+    command: ["soft-reset"]
+    volumes:
+      - monad-home:/home/monad
+    environment:
+      <<: *monad-env
+      BUCKET_URL: ${BUCKET_URL:-https://bucket.monadinfra.com}
+
+  # `./ethd grow`: extend the TrieDB image after raising TRIEDB_SIZE_GB (node stopped).
+  grow:
+    <<: *host-privileged
+    profiles: ["tools"]
+    command: ["grow"]
+    depends_on:
+      host-init:
+        condition: service_healthy
+    environment:
+      <<: *host-env
+
+  # Shell with the monad binaries and the node's volume (monad-mpt, monad-cli, ...).
+  # `./ethd cmd run --rm cli monad-mpt --storage /hostdev/triedb` needs the node's device: start the stack first.
+  cli:
+    <<: [*monad, *monad-runtime]
+    network_mode: host
+    profiles: ["tools"]
+    restart: "no"
+    command: ["shell"]
+    environment:
+      <<: *monad-env
 
 volumes:
-  monad-bft-data:
-  triedb-data:
-  keystore-data:
+  monad-home:
+  triedb-img:

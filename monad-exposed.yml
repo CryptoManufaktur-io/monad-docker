@@ -1,6 +1,10 @@
+# Publish RPC and metrics on all host interfaces instead of loopback. Docker-published ports bypass UFW, so
+# prefer ext-network.yml (Traefik) and only use this on a host that is otherwise firewalled.
 services:
-  monad:
-    ports:
-      - ${RPC_PORT:-8545}:${RPC_PORT:-8545}/tcp
-      - ${WS_PORT:-8546}:${WS_PORT:-8546}/tcp
-      - ${METRICS_PORT:-8889}:${METRICS_PORT:-8889}/tcp
+  rpc:
+    ports: !override
+      - 0.0.0.0:${RPC_PORT:-8080}:${RPC_PORT:-8080}/tcp
+      - 0.0.0.0:9144:9144/tcp
+  otelcol:
+    environment:
+      METRICS_BIND: 0.0.0.0
