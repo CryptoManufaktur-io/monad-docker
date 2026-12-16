@@ -1,0 +1,35 @@
+# OTLP in from monad-bft / monad-rpc, Prometheus out. Same pipeline as /opt/monad/scripts/otel-config.yaml
+# in the Monad package, with the bind addresses taken from the environment.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+
+exporters:
+  prometheus:
+    endpoint: "${env:METRICS_BIND}:${env:METRICS_PORT}"
+    send_timestamps: true
+    metric_expiration: 1m
+    enable_open_metrics: true
+    resource_to_telemetry_conversion:
+      enabled: true
+
+processors:
+  batch:
+  memory_limiter:
+    limit_mib: 1500
+    spike_limit_mib: 512
+    check_interval: 5s
+
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheus]

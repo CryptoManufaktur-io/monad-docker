@@ -1,3 +1,19 @@
+# Put rpc behind Traefik (central-proxy-docker): joins the external Traefik network and publishes the router labels.
+# The RPC is then reachable only through Traefik; the loopback port publish from monad.yml stays for local checks.
+services:
+  rpc:
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=${DOCKER_EXT_NETWORK:-traefik_default}
+      - traefik.http.routers.${RPC_HOST}.service=${RPC_HOST}
+      - traefik.http.routers.${RPC_HOST}.entrypoints=websecure
+      - traefik.http.routers.${RPC_HOST}.rule=Host(`${RPC_HOST}.${DOMAIN}`)
+      - traefik.http.routers.${RPC_HOST}.tls.certresolver=letsencrypt
+      - traefik.http.routers.${RPC_HOST}lb.service=${RPC_HOST}
+      - traefik.http.routers.${RPC_HOST}lb.entrypoints=websecure
+      - traefik.http.routers.${RPC_HOST}lb.rule=Host(`${RPC_LB}.${DOMAIN}`)
+      - traefik.http.routers.${RPC_HOST}lb.tls.certresolver=letsencrypt
+      - traefik.http.services.${RPC_HOST}.loadbalancer.server.port=${RPC_PORT:-8080}
 networks:
   default:
     name: ${DOCKER_EXT_NETWORK:-traefik_default}

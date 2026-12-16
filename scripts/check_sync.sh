@@ -8,7 +8,7 @@ Usage: check_sync.sh [options]
 Options:
   --container NAME         Docker container name or ID to run curl/jq within
   --compose-service NAME   Docker Compose service name to resolve to a container
-  --local-rpc URL          Local RPC URL (default: http://127.0.0.1:${RPC_PORT:-8545})
+  --local-rpc URL          Local RPC URL (default: http://127.0.0.1:${RPC_PORT:-8080})
   --public-rpc URL         Public/reference RPC URL (required)
   --block-lag N            Acceptable lag in blocks (default: 2)
   --no-install             Do not install curl/jq inside the container
@@ -18,7 +18,7 @@ Options:
 Examples:
   ./scripts/check_sync.sh
   ./scripts/check_sync.sh --public-rpc https://monad-rpc.publicnode.com:443
-  ./scripts/check_sync.sh --compose-service monad --public-rpc https://monad-rpc.publicnode.com:443
+  ./scripts/check_sync.sh --compose-service rpc --public-rpc https://monad-rpc.publicnode.com:443
   CONTAINER=monad-1 PUBLIC_RPC=https://monad-rpc.publicnode.com:443 ./scripts/check_sync.sh
 USAGE
 }
@@ -81,7 +81,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-LOCAL_RPC="${LOCAL_RPC:-http://127.0.0.1:${RPC_PORT:-8545}}"
+LOCAL_RPC="${LOCAL_RPC:-http://127.0.0.1:${RPC_PORT:-8080}}"
 PUBLIC_RPC="${PUBLIC_RPC:-}"
 
 resolve_container_error=""

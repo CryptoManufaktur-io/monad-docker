@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 __project_name="Monad Docker"
 __app_name="Monad node"
-__sample_service="monad"
+__sample_service="rpc"
 __docker_exe="docker"
 __old_docker=0
 __compose_exe="docker compose"
@@ -28,7 +28,9 @@ version() {
 # Client versions
   case "${__value}" in
     *monad.yml* )
-      __docompose exec monad monad version
+      __get_value_from_env "MONAD_VERSION" "${__env_file}" "__value"
+      echo "Monad package version: ${__value}"
+      __docompose ps --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}'
       ;;&
   esac
 }
@@ -39,7 +41,83 @@ __prep_conffiles() {
 }
 
 
+# Create .env on first use and plan the CPU split once, from this host's topology
+__prep_env() {
+  if [ ! -f "${__env_file}" ]; then
+    cp default.env "${__env_file}"
+    echo "Created ${__env_file} from default.env. Review it (NODE_NAME, TRIEDB_*, COMPOSE_FILE) before relying on the defaults."
+  fi
+  local __n
+  __get_value_from_env "NODE_NAME" "${__env_file}" "__n"
+  if [ "${__n}" = "full_monad_docker" ]; then  # node names must be unique on the network
+    __update_value_in_env NODE_NAME "full_monad_docker_$(hostname -s | tr -c 'A-Za-z0-9\n' '_')" "${__env_file}"
+  fi
+  local __e __b __r
+  __get_value_from_env "EXEC_CPUS" "${__env_file}" "__e"
+  __get_value_from_env "BFT_CPUS" "${__env_file}" "__b"
+  __get_value_from_env "RPC_CPUS" "${__env_file}" "__r"
+  if [[ -z "${__e}" && -z "${__b}" && -z "${__r}" && -d /sys/devices/system/cpu/cpu0/topology ]]; then
+    __plan_cpus
+  fi
+}
+
+
+# One hardware thread per physical core (the lowest sibling), first core left to the OS.
+# Execution gets what is left after bft and rpc take about 4/15 each, the split the reference node uses.
+__plan_cpus() {
+  local __cpu __n __sib __cores=() __usable __nb __nr __ne
+  while read -r __n; do
+    __sib=$(<"/sys/devices/system/cpu/cpu${__n}/topology/thread_siblings_list")
+    [[ "${__sib%%[,-]*}" == "${__n}" ]] && __cores+=("${__n}")
+  done < <(find /sys/devices/system/cpu -maxdepth 1 -name 'cpu[0-9]*' | sed 's|.*/cpu||' | sort -n)
+  __usable=$(( ${#__cores[@]} - 1 ))
+  if [ "${__usable}" -lt 3 ]; then
+    echo "Only ${#__cores[@]} physical cores found: not pinning CPUs. Set EXEC_CPUS/BFT_CPUS/RPC_CPUS yourself."
+    return 0
+  fi
+  __nb=$(( __usable * 4 / 15 )); [ "${__nb}" -lt 1 ] && __nb=1
+  __nr=${__nb}
+  __ne=$(( __usable - __nb - __nr ))
+  local __list=("${__cores[@]:1}")
+  local __join
+  __join() { local IFS=,; echo "$*"; }
+  local __exec_list bft_list rpc_list
+  __exec_list=$(__join "${__list[@]:0:${__ne}}")
+  bft_list=$(__join "${__list[@]:${__ne}:${__nb}}")
+  rpc_list=$(__join "${__list[@]:$(( __ne + __nb )):${__nr}}")
+  __update_value_in_env EXEC_CPUS "${__exec_list}" "${__env_file}"
+  __update_value_in_env BFT_CPUS "${bft_list}" "${__env_file}"
+  __update_value_in_env RPC_CPUS "${rpc_list}" "${__env_file}"
+  echo "Planned CPU pinning from ${#__cores[@]} physical cores (core ${__cores[0]} stays with the OS): execution ${__exec_list}, bft ${bft_list}, rpc ${rpc_list}"
+  echo "Edit EXEC_CPUS, BFT_CPUS and RPC_CPUS in ${__env_file} to change it."
+}
+
+
+# Hand back loop device, /dev node, hugepages and sysctls. Data stays in the volumes.
+__release_host() {
+  local __keep=""
+  __get_value_from_env "KEEP_HOST_STATE" "${__env_file}" "__keep"
+  if [ "${__keep}" = "true" ]; then
+    echo "KEEP_HOST_STATE=true: leaving loop device, hugepages and sysctls in place"
+    return 0
+  fi
+  if ! __dodocker image inspect "monad:$(__monad_version)" >/dev/null 2>&1; then
+    return 0  # never built, nothing was ever set up
+  fi
+  __docompose --profile tools run --rm --no-deps host-release
+  __docompose rm -sf host-init >/dev/null 2>&1 || true   # its work was just undone; `up` must run it again
+}
+
+
+__monad_version() {
+  local __v=""
+  __get_value_from_env "MONAD_VERSION" "${__env_file}" "__v"
+  echo "${__v:-0.17.1}"
+}
+
+
 start() {
+  __prep_env
   __docompose up -d --remove-orphans "$@"
 }
 
@@ -49,8 +127,8 @@ __env_migrate() {
     return 0
   fi
 
-  __old_vars=( MONAD_VERSION )
-  __new_vars=( MONAD_TAG )
+  __old_vars=()
+  __new_vars=()
 
   __var=ENV_VERSION
   __get_value_from_env "${__var}" "default.env" "__target_ver"
@@ -899,6 +977,9 @@ run() {
 
 stop() {
   __docompose down --remove-orphans "$@"
+  if [ "$#" -eq 0 ] && [ -f "${__env_file}" ]; then
+    __release_host
+  fi
 }
 
 
@@ -919,6 +1000,57 @@ logs() {
   __docompose logs "$@"
 }
 
+status() {
+  __docompose ps --all --format 'table {{.Service}}\t{{.Status}}'
+  local __port=8080
+  __get_value_from_env "RPC_PORT" "${__env_file}" "__port"
+  echo
+  local __hex
+  __hex=$(curl -s --max-time 5 -X POST -H 'content-type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"}' "http://127.0.0.1:${__port}" | sed -n 's/.*"result":"\(0x[0-9a-f]*\)".*/\1/p') || true
+  if [ -n "${__hex}" ]; then echo "Local RPC block: $(( __hex ))"; else echo "Local RPC not answering on 127.0.0.1:${__port}"; fi
+  __docompose --profile tools run --rm --no-deps -T cli /bin/bash -c 'cat /home/monad/.docker-state/restore-timings.json 2>/dev/null' || true
+}
+
+
+# fio on a scratch image: plain file vs loop device. Stop the node first, or the numbers are not worth much.
+bench() {
+  __prep_env
+  if [[ "$*" != *--force* ]] && [ -n "$(__docompose ps -q bft execution rpc 2>/dev/null)" ]; then
+    echo "The node is running and would skew the benchmark. Run \"${__me} down\" first, or pass --force."
+    exit 1
+  fi
+  __docompose --profile tools run --rm bench
+}
+
+
+# Monad "soft reset": stop the Monad services, fetch a fresh forkpoint, start again (statesync does the catching up)
+soft_reset() {
+  __prep_env
+  __docompose stop bft execution rpc
+  __docompose --profile tools run --rm --no-deps soft-reset
+  __docompose start bft execution rpc
+}
+
+
+# Extend the TrieDB image after raising TRIEDB_SIZE_GB in .env
+grow() {
+  __prep_env
+  if [ -n "$(__docompose ps -q bft execution rpc 2>/dev/null)" ]; then
+    echo "Stop the node first: \"${__me} down\", then \"${__me} grow\", then \"${__me} up\"."
+    exit 1
+  fi
+  __docompose --profile tools run --rm grow
+  __release_host
+}
+
+
+# Manual host release without stopping anything else (the same thing "down" does at the end)
+release() {
+  __release_host
+}
+
+
 check_sync() {
   local __sync_exit=0
   if [[ $# -eq 0 ]]; then
@@ -926,7 +1058,7 @@ check_sync() {
     __port_to_use=""
     __get_value_from_env "${__var}" "${__env_file}" "__port_to_use"
 
-    bash scripts/check_sync.sh --public-rpc https://monad-rpc.publicnode.com:443 --compose-service monad --local-rpc http://127.0.0.1:"${__port_to_use}" || __sync_exit=$?
+    bash scripts/check_sync.sh --public-rpc https://monad-rpc.publicnode.com:443 --compose-service rpc --local-rpc http://127.0.0.1:"${__port_to_use}" || __sync_exit=$?
   else
     bash scripts/check_sync.sh "$@" || __sync_exit=$?
   fi
@@ -1035,8 +1167,18 @@ __full_help() {
   echo "    prints the version(s) of currently running client(s)"
   echo "  logs"
   echo "    shows logs"
+  echo "  status"
+  echo "    shows containers, the local RPC block and the snapshot restore timings"
   echo "  check-sync"
   echo "    compare local node status to a public RPC to verify sync"
+  echo "  bench [--force]"
+  echo "    fio random/sequential I/O on a scratch image: plain file vs loop device. Stop the node first"
+  echo "  soft-reset"
+  echo "    fresh forkpoint + restart of bft/execution/rpc; use when the node is stuck behind after downtime or a reboot"
+  echo "  grow"
+  echo "    extend the TrieDB image after raising TRIEDB_SIZE_GB in .env (node stopped, data kept)"
+  echo "  release"
+  echo "    detach the loop device, remove the /dev node, restore hugepages and sysctls (down does this too)"
   echo "  cmd <command>"
   echo "    executes an arbitrary Docker Compose command. Use \"cmd help\" to list them"
   echo "  terminate"
@@ -1140,8 +1282,10 @@ if ! __docompose --help >/dev/null 2>&1; then
 fi
 
 case "$__command" in
-  help|update|up|start|down|stop|restart|version|logs|cmd|terminate|space)
+  help|update|up|start|down|stop|restart|version|logs|cmd|terminate|space|status|bench|release|grow)
     $__command "$@";;
+  soft-reset)
+    soft_reset "$@";;
   check-sync)
     check_sync "$@";;
   *)
